@@ -1,0 +1,147 @@
+# A release: a tag v1.2.3 publishes the images docker-compose.yml runs, for amd64 and arm64 servers:
+#   ghcr.io/postory-io/postory-back   the API, and every worker, the clock and the migrations (one image)
+#   ghcr.io/postory-io/postory-front  the pages; it holds no address of its own, so one image serves any domain
+# tagged 1.2.3, 1.2 and latest (a pre-release, v1.2.3-rc.1, only its own tag).
+#
+# The subscription bridge (local_ai/, ai-bridge) is never published: it bundles the Claude Code, Codex, Grok and
+# Antigravity command-line tools, whose licences let each person install them but not us hand them out inside an
+# image. Every server builds it itself, from those makers' own downloads.
+#
+# Beside each image goes postory-back:1.2.3-sources and postory-front:1.2.3-sources: the sources and build scripts of
+# the third-party GPL and LGPL work inside it, at the exact versions it holds (.github/sources/collect.py).
+#
+# Each architecture builds on its own kind of runner (emulating arm64 would take the front's build hours), by
+# digest; the last job joins the two into one tag.
+name: release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io/postory-io
+
+jobs:
+  build:
+    strategy:
+      fail-fast: true
+      matrix:
+        image: [back, front]
+        platform: [linux/amd64, linux/arm64]
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+            arch: amd64
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: v  # the version without its tag's "v": the app reports 0.3.0, not v0.3.0
+        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+      - id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ./${{ matrix.image }}
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            APP_VERSION=${{ steps.v.outputs.version }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.licenses=AGPL-3.0-or-later
+            org.opencontainers.image.version=${{ steps.v.outputs.version }}
+          outputs: type=image,name=${{ env.REGISTRY }}/postory-${{ matrix.image }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=${{ matrix.image }}-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}-${{ matrix.arch }}
+      - run: |
+          mkdir -p digests
+          touch "digests/${DIGEST#sha256:}"
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digest-${{ matrix.image }}-${{ matrix.arch }}
+          path: digests/*
+          retention-days: 1
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        image: [back, front]
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: digest-${{ matrix.image }}-*
+          merge-multiple: true
+          path: digests
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.REGISTRY }}/postory-${{ matrix.image }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+          flavor: |
+            latest=auto
+      - working-directory: digests
+        env:
+          IMAGE: ${{ env.REGISTRY }}/postory-${{ matrix.image }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          docker buildx imagetools create $(printf -- '-t %s ' $TAGS) $(printf "$IMAGE@sha256:%s " *)
+      - run: docker buildx imagetools inspect "${{ env.REGISTRY }}/postory-${{ matrix.image }}:${{ steps.meta.outputs.version }}"
+
+  sources:
+    needs: publish
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [back, front]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - env:
+          IMAGE: ${{ env.REGISTRY }}/postory-${{ matrix.image }}
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          python3 .github/sources/collect.py "$IMAGE:$version" "$RUNNER_TEMP/sources"
+          printf 'FROM scratch\nLABEL org.opencontainers.image.source=https://github.com/%s\nCOPY . /\n' "$GITHUB_REPOSITORY" \
+            > "$RUNNER_TEMP/Dockerfile"
+          docker build --provenance=false -f "$RUNNER_TEMP/Dockerfile" -t "$IMAGE:$version-sources" "$RUNNER_TEMP/sources"
+          docker push "$IMAGE:$version-sources"
